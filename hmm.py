@@ -12,9 +12,16 @@ from datetime import datetime
 
 
 # TODO list:
-# - Attempt adding a third parameter, or substituting one; candidates:
-#   - Volume
+# - Fix commented-out plot after rolling window (use results from evaluation?)
+# - When plotting with 2-state model, always have the bullish state colored green and bearish state red
+# - Consider using September/October 2025 as beginning of backtesting or rolling window (when I restarted investing)
+# - Attempt adding a third parameter, or substituting one; candidates include:
 #   - Difference between last day's close and next day's open
+#   - Macroeconomic indicators (interest rate, unemployment, major events)?
+#   - Replace Range with better volatility estimators 
+#     - True Range, Parkinson, Garman-Klass)?
+#   - Replace Returns with candle shape
+#     - More than just Close to calculate Returns - something like (Close - Low) / (High - Low)
 
 
 print("\n|Phase 1: Fetch data|")

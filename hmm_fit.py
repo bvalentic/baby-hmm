@@ -13,7 +13,11 @@ import time
 
 # TODO list:
 # - Use highest-scoring model (win rate and Sharpe) as selected model
+#   - Run baseline strategies and trading algorithms to see how model performs
 #   - Iterate and use top N in another round of modeling
+# - Incorporate macroeconomic indicators (interest rate, unemployment, major events)?
+#   - hmm.py also has model changes in todo - make sure this stays in sync with that
+# - Add ability to save or recall model for later use
 
 # use SPY (S&P 500 ETF) for a good mix of regimes
 data_set = "SPY"
