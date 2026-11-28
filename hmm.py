@@ -40,7 +40,8 @@ end_date = "2025-01-01"
 interval = "1d"
 
 data = yf.download(data_set, start=start_date, end=end_date, interval=interval)
-data = functions.flatten_yfinance_columns(data)
+if data is not None:
+    data = functions.flatten_yfinance_columns(data)
 
 # separate dataset into training and testing data
 if data is None or data.empty:
@@ -52,6 +53,8 @@ if data is None or data.empty:
 train_size = int(len(data) * 0.70)
 train_data = data[:train_size].copy()
 test_data = data[train_size:].copy()
+if len(train_data) < 4 or len(test_data) < 2:
+    raise RuntimeError("Insufficient initial market data to train and test the HMM.")
 # get the initial start and end dates of testing
 test_start = test_data['Close'].index[0]
 test_end = test_data['Close'].index[-1]
@@ -61,6 +64,8 @@ train_data['Returns'], train_data['Range'] = functions.get_two_state_data(train_
 
 # hmmlearn expects a 2D array of shape (n_samples, n_features)
 X = functions.get_two_state_values(train_data)
+if len(X) < 3:
+    raise RuntimeError("Insufficient training observations after feature creation.")
 
 print("\n|Phase 2: Build & train model|")
 
@@ -95,7 +100,7 @@ model = hmm.GaussianHMM(
 model.fit(X)
 
 # model estimates which "hidden state" generated the data for each day
-hidden_states = model.predict(X)
+hidden_states = functions.causal_states(model, X)
 
 # add states back to the dataframe for analysis
 train_data['State'] = hidden_states
@@ -213,8 +218,7 @@ functions.print_sharpe_block("Training", train_data['Strategy_Returns'], train_d
 
 # check if the model makes a good prediction:
 # get the transitional matrix for the final state
-train_features_final = train_data.iloc[-1:][['Returns', 'Range']].values
-train_prediction_final = model.predict(train_features_final)[0]
+train_prediction_final = hidden_states[-1]
 train_transmat_final = model.transmat_[train_prediction_final]
 print(f"Probabilities for next state: {train_transmat_final}")
 # get largest state, to see if first index of new model.predict matches 
@@ -227,9 +231,11 @@ print("\n|Phase 6: Initial test on new data|")
 test_data['Returns'], test_data['Range'] = functions.get_two_state_data(test_data)
 
 X_test = functions.get_two_state_values(test_data)
+if len(X_test) < 1:
+    raise RuntimeError("No test observations remain after feature creation.")
 
 # predict uses the existing model parameters to predict the next state
-test_states = model.predict(X_test)
+test_states = functions.causal_states(model, X_test, history=X)
 test_data['State'] = test_states
 print(f"Size of test data frame: {len(test_data['State'])}")
 
@@ -334,6 +340,8 @@ print(f"Fetching data up to {most_recent_date}")
 
 # don't include #end=most_recent_date; it excludes it from results
 new_data = yf.download(data_set, start=last_date)
+if new_data is None:
+    raise RuntimeError("No recent market data returned.")
 new_data = functions.flatten_yfinance_columns(new_data)
 
 # we'll do a 1-year rolling window
@@ -347,12 +355,16 @@ print("Creating new data series for rolling window...")
 # drop the 'Returns' and 'Range' columns from the tail of test_data 
 # so they don't create NaN columns in the new_data section during concat
 # then concatenate and remove duplicates (the overlapping last_date)
-buffer_data = test_data.tail(window_size)[['Open', 'High', 'Low', 'Close', 'Volume']]
+buffer_data = test_data.tail(window_size + 1)[['Open', 'High', 'Low', 'Close', 'Volume']]
+if len(buffer_data) < window_size + 1:
+    raise RuntimeError("Insufficient historical data for the rolling window.")
 full_df = pd.concat([buffer_data, new_data])
 full_df = full_df[~full_df.index.duplicated(keep='last')]
 print(f"Size of full data frame: {len(full_df)}")
 
 full_df['Returns'], full_df['Range'] = functions.get_two_state_data(full_df)
+if len(full_df) <= window_size:
+    raise RuntimeError("No new trading days are available for rolling evaluation.")
 
 print(f"New data successfully merged. Total rows: {len(full_df)}")
 print(f"End date: {full_df.index[-1].strftime("%Y-%m-%d")}")
@@ -370,12 +382,8 @@ print("\n!|--Last chance to verify data before rolling window logs--|!\n")
 
 # now before rolling window, check the model's prediction
 # get the transitional matrix for the final state
-test_features_final = test_data.iloc[-1:][['Returns', 'Range']].values
-test_prediction_final = model.predict(test_features_final)[0]
+test_prediction_final = test_states[-1]
 test_transmat_final = model.transmat_[test_prediction_final]
-# get largest state, to see if first index of new model.predict matches 
-test_predicted_chance_final = test_transmat_final.max()
-test_predicted_state_final = np.where(test_transmat_final == test_predicted_chance_final)[0][0]
 
 run_count = 0
 signals = []
@@ -384,10 +392,12 @@ exception_list = []
 empty_bull_regime_windows = []
 
 # use prediction from test data
-current_predicted_high_chance = test_predicted_chance_final 
-current_predicted_index = test_predicted_state_final 
+forecast_bull_probability = float(test_transmat_final[bull_regimes].sum())
+forecast_bull = forecast_bull_probability >= 0.5
+forecast_confidence = max(forecast_bull_probability, 1.0 - forecast_bull_probability)
 model_score = 0
 correct_predictions = 0
+scored_count = 0
 # add high streak?
 
 print(f"Executing {window_size}-day rolling window from {last_date} to {most_recent_date}:")
@@ -399,7 +409,7 @@ for i in range(window_size, len(full_df)):
     
     try:
         model.fit(X_train)
-        current_state = model.predict(current_features)[0]
+        current_state = model.predict(np.vstack((X_train, current_features)))[-1]
 
         bull_regimes = functions.compute_bull_regimes(model, volatility_threshold)
         if not bull_regimes:
@@ -409,17 +419,18 @@ for i in range(window_size, len(full_df)):
         signals.append(signal)
         states.append(current_state)
 
-        # "score" model based on whether or not prediction is correct
-        # using percentage like a 0-100 confidence scale
-        if current_state == current_predicted_index:
-            model_score += current_predicted_high_chance
-            correct_predictions += 1
-        else:
-            model_score -= current_predicted_high_chance
-        # set next values to "current"
-        current_transmat = model.transmat_[current_state]
-        current_predicted_high_chance = current_transmat.max()
-        current_predicted_index = np.where(current_transmat == current_predicted_high_chance)[0][0]
+        # Score yesterday's direction forecast against today's observed return.
+        if forecast_bull is not None:
+            actual_up = float(full_df['Returns'].iloc[i]) > 0
+            correct = forecast_bull == actual_up
+            correct_predictions += int(correct)
+            model_score += forecast_confidence if correct else -forecast_confidence
+            scored_count += 1
+        # Forecast the next day's direction using this fit's state labels.
+        next_probabilities = model.transmat_[current_state]
+        forecast_bull_probability = float(next_probabilities[bull_regimes].sum())
+        forecast_bull = forecast_bull_probability >= 0.5
+        forecast_confidence = max(forecast_bull_probability, 1.0 - forecast_bull_probability)
 
     except Exception as e:
         # if model fails to converge, use signal from previous day
@@ -428,6 +439,7 @@ for i in range(window_size, len(full_df)):
         signals.append(signals[-1] if signals else 0)
         states.append(states[-1] if states else 0)
         exception_list.append(i)
+        forecast_bull = None
         continue
 
 print("\nRolling window complete.")
@@ -437,8 +449,10 @@ print(f"Windows with no bullish regime detected (fully out of market): {len(empt
 print("Compiling data...\n")
 
 print(f"Model score: {model_score:.4f}")
-win_rate = correct_predictions / run_count
-print(f"Win rate: {win_rate:.2%} ({correct_predictions}/{run_count})")
+if scored_count == 0:
+    raise RuntimeError("No rolling forecasts were scored successfully.")
+win_rate = correct_predictions / scored_count
+print(f"Directional forecast accuracy: {win_rate:.2%} ({correct_predictions}/{scored_count})")
 
 # set new bullish states in case they've changed
 # (shouldn't change after rolling window, but just to be safe)

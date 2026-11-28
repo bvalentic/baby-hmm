@@ -76,6 +76,18 @@ def get_four_state_data(data_frame):
 def get_two_state_values(data_frame):
     return data_frame[['Returns', 'Range']].values
 
+
+def causal_states(model, features, history=None):
+    """Decode each day's state without supplying later observations."""
+    if history is None:
+        history = np.empty((0, features.shape[1]))
+
+    return np.array([
+        model.predict(np.vstack((history, features[:day + 1])))[-1]
+        for day in range(len(features))
+    ])
+
+
 def get_modified_two_state_values(data_frame):
     return data_frame[['Delta', 'Returns']].values
 

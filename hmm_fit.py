@@ -33,34 +33,48 @@ interval = "1d"
 # seems to be 1 model ~= 3.23s total runtime
 # (refactor had it down to 1.97s)
 max_model_count = 16
+if max_model_count <= 0:
+    raise ValueError("max_model_count must be positive.")
 
 # we'll do a 1-year rolling window
 # 252 trading days in a year
 window_size = 252 
 
 data = yf.download(data_set, start=start_date, end=end_date, interval=interval)
+if data is not None:
+    data = functions.flatten_yfinance_columns(data)
 
 # separate dataset into training and testing data
-if(data is not None):
-    train_size = int(len(data) * 0.70)
-    train_data = data[:train_size].copy()
-    test_data = data[train_size:].copy()
+if data is None or data.empty:
+    raise RuntimeError("No initial market data returned.")
+train_size = int(len(data) * 0.70)
+train_data = data[:train_size].copy()
+test_data = data[train_size:].copy()
+if len(train_data) < 4 or len(test_data) < 2:
+    raise RuntimeError("Insufficient initial market data to train and test the HMM.")
 
 # more data
 last_date = test_data.index[-1].strftime("%Y-%m-%d")
 most_recent_date = datetime.today().strftime("%Y-%m-%d")
 new_data = yf.download(data_set, start=last_date)
+if new_data is None:
+    raise RuntimeError("No recent market data returned.")
+new_data = functions.flatten_yfinance_columns(new_data)
 
 # using returns and volatility:
 train_data['Returns'], train_data['Range'] = functions.get_two_state_data(train_data)
 
 # hmmlearn expects a 2D array of shape (n_samples, n_features)
 X = functions.get_two_state_values(train_data)
+if len(X) < 3:
+    raise RuntimeError("Insufficient training observations after feature creation.")
 
 # prepare the test features (must be the same columns as training)
 test_data['Returns'], test_data['Range'] = functions.get_two_state_data(test_data)
 
 X_test = functions.get_two_state_values(test_data)
+if len(X_test) < 1:
+    raise RuntimeError("No test observations remain after feature creation.")
 
 # combine with a bit of old data so the first "new" prediction has a training window
 # use most recent trading year from old data
@@ -68,12 +82,16 @@ X_test = functions.get_two_state_values(test_data)
 # drop the 'Returns' and 'Range' columns from the tail of test_data 
 # so they don't create NaN columns in the new_data section during concat
 # then concatenate and remove duplicates (the overlapping last_date)
-buffer_data = test_data.tail(window_size)[['Open', 'High', 'Low', 'Close', 'Volume']]
+buffer_data = test_data.tail(window_size + 1)[['Open', 'High', 'Low', 'Close', 'Volume']]
+if len(buffer_data) < window_size + 1:
+    raise RuntimeError("Insufficient historical data for the rolling window.")
 # doing iloc and copy as suggested makes the model quicker, but seems to drop values
 # buffer_data = test_data.iloc[window_size:][['Open', 'High', 'Low', 'Close', 'Volume']].copy()
 full_df = pd.concat([buffer_data, new_data])
 full_df = full_df[~full_df.index.duplicated(keep='last')]
 full_df['Returns'], full_df['Range'] = functions.get_two_state_data(full_df)
+if len(full_df) <= window_size:
+    raise RuntimeError("No new trading days are available for rolling evaluation.")
 
 # number of market regimes
 n_components = 2
@@ -112,7 +130,7 @@ while model_number < max_model_count:
     model.fit(X)
 
     # model estimates which "hidden state" generated the data for each day
-    hidden_states = model.predict(X)
+    hidden_states = functions.causal_states(model, X)
 
     # add states back to the dataframe for analysis
     train_data['State'] = hidden_states
@@ -124,7 +142,7 @@ while model_number < max_model_count:
         train_bull_regimes.append(i)
 
     # predict uses the existing model parameters to predict the next state
-    test_states = model.predict(X_test)
+    test_states = functions.causal_states(model, X_test, history=X)
     test_data['State'] = test_states
 
     # next phase - rolling window and walk-forward
@@ -139,12 +157,8 @@ while model_number < max_model_count:
 
     # now before rolling window, check the model's prediction
     # get the transitional matrix for the final state
-    test_features_final = functions.get_two_state_values(test_data.iloc[-1:])
-    test_prediction_final = model.predict(test_features_final)[0]
+    test_prediction_final = test_states[-1]
     test_transmat_final = model.transmat_[test_prediction_final]
-    # get largest state, to see if first index of new model.predict matches 
-    test_predicted_chance_final = test_transmat_final.max()
-    test_predicted_state_final = np.where(test_transmat_final == test_predicted_chance_final)[0][0]
 
     run_count = 0
     signals = []
@@ -152,10 +166,12 @@ while model_number < max_model_count:
     exception_list = []
 
     # use prediction from test data
-    current_predicted_high_chance = test_predicted_chance_final 
-    current_predicted_index = test_predicted_state_final 
+    forecast_bull_probability = float(test_transmat_final[train_bull_regimes].sum())
+    forecast_bull = forecast_bull_probability >= 0.5
+    forecast_confidence = max(forecast_bull_probability, 1.0 - forecast_bull_probability)
     model_score = 0
     correct_predictions = 0
+    scored_count = 0
 
     for i in range(window_size, len(full_df)):
         run_count += 1
@@ -164,7 +180,7 @@ while model_number < max_model_count:
         
         try:
             model.fit(X_train)
-            current_state = model.predict(current_features)[0]
+            current_state = model.predict(np.vstack((X_train, current_features)))[-1]
 
             positive_return_regimes = np.where(model.means_[:, 0] > 0)[0]
             bull_regimes = []
@@ -175,17 +191,18 @@ while model_number < max_model_count:
             signals.append(signal)
             states.append(current_state)
 
-            # "score" model based on whether or not prediction is correct
-            # using percentage like a 0-100 confidence scale
-            if current_state == current_predicted_index:
-                model_score += current_predicted_high_chance
-                correct_predictions += 1
-            else:
-                model_score -= current_predicted_high_chance
-            # set next values to "current"
-            current_transmat = model.transmat_[current_state]
-            current_predicted_high_chance = current_transmat.max()
-            current_predicted_index = np.where(current_transmat == current_predicted_high_chance)[0][0]
+            # Score yesterday's direction forecast against today's observed return.
+            if forecast_bull is not None:
+                actual_up = float(full_df['Returns'].iloc[i]) > 0
+                correct = forecast_bull == actual_up
+                correct_predictions += int(correct)
+                model_score += forecast_confidence if correct else -forecast_confidence
+                scored_count += 1
+            # Forecast the next day's direction using this fit's state labels.
+            next_probabilities = model.transmat_[current_state]
+            forecast_bull_probability = float(next_probabilities[bull_regimes].sum())
+            forecast_bull = forecast_bull_probability >= 0.5
+            forecast_confidence = max(forecast_bull_probability, 1.0 - forecast_bull_probability)
 
         except Exception as e:
             # if model fails to converge, use signal from previous day
@@ -194,9 +211,12 @@ while model_number < max_model_count:
             signals.append(signals[-1] if signals else 0)
             states.append(states[-1] if states else 0)
             exception_list.append(i)
+            forecast_bull = None
             continue
 
-    win_rate = correct_predictions / run_count
+    if scored_count == 0:
+        raise RuntimeError("No rolling forecasts were scored successfully.")
+    win_rate = correct_predictions / scored_count
     model_list.append(model)
     score_list.append(model_score)
     win_rate_list.append(win_rate)
@@ -218,7 +238,7 @@ print(f"\nRun time: {end - start:.2f}s")
 print(f"Model count: {len(model_list)}")
 print(f"Winning model: {high_index}")
 print(f"High score: {score_list[high_index]:.2f}")
-print(f"High win rate: {win_rate_list[high_index]:.2%}")
+print(f"Highest directional forecast accuracy: {win_rate_list[high_index]:.2%}")
 
 # set new bullish states in case they've changed
 # special case if all regimes are bull regimes? Redo, grab next model, or just notate it?
@@ -233,10 +253,8 @@ new_results = full_results.iloc[window_size:].copy() # avoid SettingWithCopyWarn
 new_results['Signal'] = winning_signals
 new_results['State'] = winning_states
 
-# get the state for most recent time interval
-# use iloc[-1:] to get the latest data point
-most_recent_features = new_results.iloc[-1:][['Returns', 'Range']].values
-most_recent_state = model.predict(most_recent_features)[0]
+# Get the latest state decoded during the winning rolling run.
+most_recent_state = winning_states[-1]
 
 # access the transition matrix
 # a matrix of [Current State, Next State] probabilities
