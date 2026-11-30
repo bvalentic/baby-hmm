@@ -131,7 +131,8 @@ class ModelTrainer():
             # drop the 'Returns' and 'Range' columns from the tail of test_data 
             # so they don't create NaN columns in the new_data section during concat
             # then concatenate and remove duplicates (the overlapping last_date)
-            buffer_data = test_data.tail(window_size)[['Open', 'High', 'Low', 'Close', 'Volume']]
+            # Keep one extra price row because calculating Returns drops the first row.
+            buffer_data = test_data.tail(window_size + 1)[['Open', 'High', 'Low', 'Close', 'Volume']]
             full_df = pd.concat([buffer_data, new_data])
             full_df = full_df[~full_df.index.duplicated(keep='last')]
 

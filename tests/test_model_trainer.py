@@ -15,7 +15,7 @@ import model_trainer
 class _ScriptedHMM:
     """Record real feature inputs while replacing stochastic model fitting."""
 
-    def __init__(self, states=(0, 1, 0), failures=(), failure_phase="fit", means_by_window=None):
+    def __init__(self, states=(0, 1, 0, 1), failures=(), failure_phase="fit", means_by_window=None):
         self.states = states
         self.failures = set(failures)
         self.failure_phase = failure_phase
@@ -116,8 +116,8 @@ def test_trainer_downloads_requested_dates_and_configures_model(market_data, ins
         "n_components": 2, "covariance_type": "full", "min_covar": 1e-4,
         "n_iter": 100, "algorithm": "viterbi", "init_params": "stmc",
     }]
-    assert results["State"].tolist() == [0, 1, 0]
-    assert results["Signal"].tolist() == [1, 0, 1]
+    assert results["State"].tolist() == [0, 1, 0, 1]
+    assert results["Signal"].tolist() == [1, 0, 1, 0]
     pd.testing.assert_frame_equal(market_data.initial, original_initial)
     pd.testing.assert_frame_equal(market_data.recent, original_recent)
 
@@ -151,9 +151,9 @@ def test_rolling_fits_use_only_preceding_observations(market_data, install_model
 @pytest.mark.parametrize(
     ("candidate_states", "winner"),
     [
-        ([(1, 1, 1), (0, 0, 0), (1, 0, 1)], 1),
-        ([(0, 0, 0), (0, 0, 0)], 0),
-        ([(1, 0, 1), (1, 0, 0)], 1),
+        ([(1, 1, 1, 1), (0, 0, 0, 0), (1, 0, 1, 0)], 1),
+        ([(0, 0, 0, 0), (0, 0, 0, 0)], 0),
+        ([(1, 0, 1, 0), (1, 0, 0, 1)], 1),
     ],
     ids=["middle-candidate-wins", "tie-keeps-first", "all-scores-negative"],
 )
@@ -175,11 +175,11 @@ def test_selection_returns_winning_model_and_its_own_outputs(
 @pytest.mark.parametrize(
     ("failures", "expected_states", "expected_signals"),
     [
-        ((0,), [0, 1, 0], [0, 0, 1]),
-        ((1,), [0, 0, 0], [1, 1, 1]),
-        ((1, 2), [0, 0, 0], [1, 1, 1]),
-        ((0, 1), [0, 0, 0], [0, 0, 1]),
-        ((0, 1, 2), [0, 0, 0], [0, 0, 0]),
+        ((0,), [0, 1, 0, 1], [0, 0, 1, 0]),
+        ((1,), [0, 0, 0, 1], [1, 1, 1, 0]),
+        ((1, 2), [0, 0, 0, 1], [1, 1, 1, 0]),
+        ((0, 1), [0, 0, 0, 1], [0, 0, 1, 0]),
+        ((0, 1, 2, 3), [0, 0, 0, 0], [0, 0, 0, 0]),
     ],
     ids=["first-window", "middle-window", "consecutive", "recovery", "all-windows"],
 )
@@ -200,19 +200,20 @@ def test_rolling_failure_falls_back_once_per_date_and_can_recover(
 
 def test_rolling_signal_rechecks_return_and_volatility_after_each_fit(market_data, install_models):
     model = _ScriptedHMM(
-        states=(0, 0, 0),
+        states=(0, 0, 0, 0),
         means_by_window=[
             [[0.01, 0.02], [-0.01, 0.03]],
             [[-0.01, 0.02], [0.01, 0.03]],
             [[0.01, 0.08], [-0.01, 0.03]],
+            [[0.01, 0.02], [-0.01, 0.03]],
         ],
     )
     install_models(model)
 
     _, results = model_trainer.ModelTrainer("TEST", "start", "end").train_new_day_model(1)
 
-    assert results["State"].tolist() == [0, 0, 0]
-    assert results["Signal"].tolist() == [1, 0, 0]
+    assert results["State"].tolist() == [0, 0, 0, 0]
+    assert results["Signal"].tolist() == [1, 0, 0, 1]
 
 
 def test_each_candidate_receives_identical_initial_test_observations(market_data, install_models):
@@ -224,11 +225,6 @@ def test_each_candidate_receives_identical_initial_test_observations(market_data
     np.testing.assert_array_equal(first.test_inputs[0], second.test_inputs[0])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="A 252-row raw buffer loses one return row, so rolling evaluation skips the first new day.",
-)
 def test_rolling_results_include_every_new_trading_day(market_data, install_models):
     install_models(_ScriptedHMM(states=(0, 0, 0, 0)))
 
