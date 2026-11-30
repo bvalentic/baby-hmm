@@ -64,8 +64,6 @@ def run_rolling_window(model, full_df, window_size, volatility_threshold, initia
                 empty_bull_regime_windows.append(i)
 
             signal = 1 if current_state in bull_regimes else 0
-            signals.append(signal)
-            states.append(current_state)
 
             # Score yesterday's direction forecast against today's observed return.
             if forecast_bull is not None:
@@ -79,6 +77,10 @@ def run_rolling_window(model, full_df, window_size, volatility_threshold, initia
             forecast_bull_probability = float(next_probabilities[bull_regimes].sum())
             forecast_bull = forecast_bull_probability >= 0.5
             forecast_confidence = max(forecast_bull_probability, 1.0 - forecast_bull_probability)
+
+            # Record successful output only after the window's forecasting work finishes.
+            signals.append(signal)
+            states.append(current_state)
 
         except Exception as e:
             # if model fails to converge, use signal from previous day
