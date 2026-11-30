@@ -340,11 +340,6 @@ def test_future_observations_do_not_change_existing_signals_or_states(feature_fr
         np.testing.assert_array_equal(before, after)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="A late forecasting failure appends both today's output and a fallback, duplicating the date.",
-)
 def test_late_forecast_failure_still_emits_one_output_per_window(feature_frame):
     model = _ScriptedHMM(states=(0,), failures=(0,), failure_phase="forecast")
 
