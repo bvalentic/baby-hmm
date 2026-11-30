@@ -36,6 +36,10 @@ class ModelTrainer():
         # hmmlearn expects a 2D array of shape (n_samples, n_features)
         X = functions.get_two_state_values(train_data)
 
+        # Prepare test features once so every candidate uses the same observations.
+        test_data['Returns'], test_data['Range'] = functions.get_two_state_data(test_data)
+        X_test = functions.get_two_state_values(test_data)
+
         # number of market regimes
         n_components = 2
         # "full" allows features to correlate within a state
@@ -92,11 +96,6 @@ class ModelTrainer():
             # create a signal: 1 if in bullish state, 0 otherwise
             train_data['Signal'] = np.where(train_data['State'].isin(bull_regimes), 1, 0)
             
-            # prepare the test features (must be the same columns as training)
-            test_data['Returns'], test_data['Range'] = functions.get_two_state_data(test_data)
-
-            X_test = functions.get_two_state_values(test_data)
-
             # predict uses the existing model parameters to predict the next state
             test_states = model.predict(X_test)
             test_data['State'] = test_states
