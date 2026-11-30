@@ -82,6 +82,59 @@ def test_import_does_not_download_fit_plot_or_evaluate(monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
+def test_prepare_rolling_frame_keeps_window_size_warmup_before_cutoff():
+    index = pd.date_range("2025-08-25", periods=8, freq="D")
+    frame = pd.DataFrame({"Close": range(8)}, index=index)
+
+    rolling = hmm_workflow.prepare_rolling_frame(frame, "2025-09-01", 3)
+
+    assert rolling.index[:3].equals(index[4:7])
+    assert rolling.index[3:].equals(index[7:])
+    assert rolling.index[3] == pd.Timestamp("2025-09-01")
+
+
+def test_prepare_rolling_frame_rejects_missing_warmup_or_evaluation():
+    index = pd.date_range("2025-08-30", periods=3, freq="D")
+    frame = pd.DataFrame({"Close": range(3)}, index=index)
+
+    with pytest.raises(RuntimeError, match="Insufficient historical data"):
+        hmm_workflow.prepare_rolling_frame(frame, "2025-09-01", 3)
+
+    with pytest.raises(RuntimeError, match="No trading days"):
+        hmm_workflow.prepare_rolling_frame(frame.iloc[:0], "2025-09-01", 0)
+
+
+def test_two_state_regime_plot_uses_bullish_green_and_bearish_red(monkeypatch):
+    frame = pd.DataFrame(
+        {"Close": [100.0, 101.0, 99.0]},
+        index=pd.date_range("2025-01-01", periods=3),
+    )
+    plotted = []
+
+    monkeypatch.setattr(hmm_workflow.plt, "figure", lambda **kwargs: None)
+    monkeypatch.setattr(
+        hmm_workflow.plt,
+        "plot",
+        lambda *args, **kwargs: plotted.append(kwargs),
+    )
+    monkeypatch.setattr(hmm_workflow.plt, "legend", lambda: None)
+    monkeypatch.setattr(hmm_workflow.plt, "title", lambda *args: None)
+    monkeypatch.setattr(hmm_workflow.plt, "show", lambda: None)
+
+    hmm_workflow.plot_regimes(
+        frame,
+        states=[0, 1, 0],
+        bull_mask=[False, True, False],
+        title="test",
+        data_set="SPY",
+        colors=["blue", "orange"],
+        n_components=2,
+    )
+
+    assert [plot["color"] for plot in plotted] == ["grey", "green", "red"]
+    assert [plot["label"] for plot in plotted] == ["SPY", "Bullish", "Bearish"]
+
+
 def test_rolling_window_uses_past_features_and_decodes_through_current_day(feature_frame):
     model = _ScriptedHMM()
     original = feature_frame.copy(deep=True)

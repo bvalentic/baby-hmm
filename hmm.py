@@ -12,9 +12,6 @@ from datetime import datetime
 
 
 # TODO list:
-# - Fix commented-out plot after rolling window (use results from evaluation?)
-# - When plotting with 2-state model, always have the bullish state colored green and bearish state red
-# - Consider using September/October 2025 as beginning of backtesting or rolling window (when I restarted investing)
 # - Attempt adding a third parameter, or substituting one; candidates include:
 #   - Difference between last day's close and next day's open
 #   - Macroeconomic indicators (interest rate, unemployment, major events)?
@@ -22,6 +19,65 @@ from datetime import datetime
 #     - True Range, Parkinson, Garman-Klass)?
 #   - Replace Returns with candle shape
 #     - More than just Close to calculate Returns - something like (Close - Low) / (High - Low)
+
+
+ROLLING_EVALUATION_START = pd.Timestamp("2025-09-01")
+
+
+def prepare_rolling_frame(full_df, evaluation_start, window_size):
+    """Keep a contiguous warm-up window followed by the evaluation period."""
+    evaluation_start = pd.Timestamp(evaluation_start)
+    warmup = full_df.loc[full_df.index < evaluation_start].tail(window_size)
+    evaluation = full_df.loc[full_df.index >= evaluation_start]
+
+    if len(warmup) < window_size:
+        raise RuntimeError("Insufficient historical data before the rolling evaluation start.")
+    if evaluation.empty:
+        raise RuntimeError("No trading days are available for rolling evaluation.")
+
+    return pd.concat([warmup, evaluation])
+
+
+def plot_regimes(data_frame, states, bull_mask, title, data_set, colors, n_components):
+    """Plot close prices with stable bullish/bearish colors for two states."""
+    states = np.asarray(states)
+    bull_mask = np.asarray(bull_mask, dtype=bool)
+
+    if len(states) != len(data_frame) or len(bull_mask) != len(data_frame):
+        raise ValueError("Regime plot inputs must have the same length as the data frame.")
+
+    plt.figure(figsize=(12, 6))
+    plt.plot(data_frame.index, data_frame['Close'], '-', label=f"{data_set}", color='grey', markersize=1)
+
+    if n_components == 2:
+        for is_bullish, label, color in (
+            (True, "Bullish", "green"),
+            (False, "Bearish", "red"),
+        ):
+            state_mask = bull_mask == is_bullish
+            plt.plot(
+                data_frame.index[state_mask],
+                data_frame['Close'][state_mask],
+                '.',
+                label=label,
+                color=color,
+                markersize=3,
+            )
+    else:
+        for state_id in range(n_components):
+            state_mask = states == state_id
+            plt.plot(
+                data_frame.index[state_mask],
+                data_frame['Close'][state_mask],
+                '.',
+                label=f"State {state_id}",
+                color=colors[state_id],
+                markersize=3,
+            )
+
+    plt.legend()
+    plt.title(title)
+    plt.show()
 
 
 def run_rolling_window(model, full_df, window_size, volatility_threshold, initial_state, bull_regimes):
@@ -209,27 +265,16 @@ def main():
 
     print("\n|Phase 3: Plot and verify|")
 
-    # plot price, colored by state
-    plt.figure(figsize=(15, 6))
-
-    # plot line chart of market close (for now)
     print("Plotting model's detected regimes over market close:\n")
-    plt.plot(train_data['Close'], '-', label=f"{data_set}", color='grey', markersize=1)
-
-    # plot each state's closing price
-    for i in range(model.n_components):
-        state = (hidden_states == i)
-        plt.plot(
-            train_data.index[state],
-            train_data['Close'][state],
-            '.',
-            label=f'State {i}',
-            color=colors[i],
-            markersize=3
-            )
-    plt.legend()
-    plt.title('Regimes Detected by HMM - Training')
-    plt.show()
+    plot_regimes(
+        train_data,
+        hidden_states,
+        np.isin(hidden_states, bull_regimes),
+        'Regimes Detected by HMM - Training',
+        data_set,
+        colors,
+        model.n_components,
+    )
 
     print("\n|Phase 4: Test against training data|")
     train_bull_state_list = []
@@ -337,21 +382,15 @@ def main():
     test_data['Signal'] = np.where(test_data['State'].isin(bull_regimes), 1, 0)
 
     print("Plotting predicted regimes:\n")
-    plt.figure(figsize=(12, 6))
-    # plot market close, in grey, behind regime plot
-    plt.plot(test_data['Close'], '-', label=f"{data_set}", color='grey', markersize=1)
-    for i in range(model.n_components):
-        state = (test_states == i)
-        plt.plot(
-            test_data.index[state],
-            test_data['Close'][state],
-            '.',
-            label=f'State {i}',
-            color=colors[i],
-            markersize=3)
-    plt.legend()
-    plt.title(f'{data_set}: Regimes Detected by HMM - Backtesting')
-    plt.show()
+    plot_regimes(
+        test_data,
+        test_states,
+        np.isin(test_states, bull_regimes),
+        f'{data_set}: Regimes Detected by HMM - Backtesting',
+        data_set,
+        colors,
+        model.n_components,
+    )
 
     # calculate returns on HMM
     test_data['Buy_and_Hold_Returns'] = algo.buy_and_hold_pure_strategy(test_data)
@@ -436,17 +475,14 @@ def main():
     # drop the 'Returns' and 'Range' columns from the tail of test_data
     # so they don't create NaN columns in the new_data section during concat
     # then concatenate and remove duplicates (the overlapping last_date)
-    buffer_data = test_data.tail(window_size + 1)[['Open', 'High', 'Low', 'Close', 'Volume']]
-    if len(buffer_data) < window_size + 1:
+    buffer_data = test_data.tail(window_size)[['Open', 'High', 'Low', 'Close', 'Volume']]
+    if len(buffer_data) < window_size:
         raise RuntimeError("Insufficient historical data for the rolling window.")
     full_df = pd.concat([buffer_data, new_data])
     full_df = full_df[~full_df.index.duplicated(keep='last')]
     print(f"Size of full data frame: {len(full_df)}")
 
     full_df['Returns'], full_df['Range'] = functions.get_two_state_data(full_df)
-    if len(full_df) <= window_size:
-        raise RuntimeError("No new trading days are available for rolling evaluation.")
-
     print(f"New data successfully merged. Total rows: {len(full_df)}")
     print(f"End date: {full_df.index[-1].strftime("%Y-%m-%d")}")
     print(f"Compare with end date on test_data: {test_end.strftime("%Y-%m-%d")}")
@@ -461,9 +497,13 @@ def main():
 
     print("\n!|--Last chance to verify data before rolling window logs--|!\n")
 
-    print(f"Executing {window_size}-day rolling window from {last_date} to {most_recent_date}:")
+    rolling_df = prepare_rolling_frame(full_df, ROLLING_EVALUATION_START, window_size)
+    print(
+        f"Executing {window_size}-day rolling window for evaluation from "
+        f"{ROLLING_EVALUATION_START.strftime('%Y-%m-%d')} to {most_recent_date}:"
+    )
     rolling = run_rolling_window(
-        model, full_df, window_size, volatility_threshold, test_states[-1], bull_regimes
+        model, rolling_df, window_size, volatility_threshold, test_states[-1], bull_regimes
     )
     run_count = rolling["run_count"]
     signals = rolling["signals"]
@@ -475,7 +515,7 @@ def main():
     scored_count = rolling["scored_count"]
 
     print("\nRolling window complete.")
-    print(f"Executed {run_count}/{len(full_df)-window_size} runs.")
+    print(f"Executed {run_count}/{len(rolling_df)-window_size} runs.")
     print(f"Exceptions: {exception_list}\n")
     print(f"Windows with no bullish regime detected (fully out of market): {len(empty_bull_regime_windows)}\n")
     print("Compiling data...\n")
@@ -491,8 +531,7 @@ def main():
     bull_regimes = functions.compute_bull_regimes(model, volatility_threshold)
 
     # add the signals to dataframe
-    full_results = full_df.copy()
-    new_results = full_results[window_size:].copy()
+    new_results = rolling_df[window_size:].copy()
     new_results['Signal'] = signals
     new_results['State'] = states
 
@@ -520,23 +559,16 @@ def main():
 
     print(f"Guessing win rate: {guess_win_rate:.2%}\n")
 
-    # plot market and regimes from final window
-    # print("Plotting predicted regimes with rolling window:\n")
-    # plt.figure(figsize=(12, 6))
-    # # plot market close, in grey, behind regime plot
-    # plt.plot(new_results['Close'], '-', label=f"{data_set}", color='grey', markersize=1)
-    # for i in range(model.n_components):
-    #     state = (states == i)
-    #     plt.plot(
-    #         new_results.index[state],
-    #         new_results['Close'][state],
-    #         '.',
-    #         label=f'State {i}',
-    #         color=colors[i],
-    #         markersize=3)
-    # plt.legend()
-    # plt.title(f'{data_set}: Regimes Detected by HMM - Rolling Window')
-    # plt.show()
+    print("Plotting predicted regimes with rolling window:\n")
+    plot_regimes(
+        new_results,
+        states,
+        new_results['Signal'].to_numpy() == 1,
+        f'{data_set}: Regimes Detected by HMM - Rolling Window',
+        data_set,
+        colors,
+        model.n_components,
+    )
 
     print("Plotting rolling window returns:\n")
     # plot algorithm portfolio
