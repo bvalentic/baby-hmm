@@ -271,11 +271,6 @@ def test_appending_future_observations_preserves_existing_outputs(feature_frame)
         np.testing.assert_array_equal(before, after)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="A failure after appending today's output also appends a fallback, duplicating that date.",
-)
 def test_late_forecast_failure_still_emits_one_output_per_window(feature_frame):
     model = _ScriptedHMM(states=(0,), failures=(0,), failure_phase="forecast")
 
