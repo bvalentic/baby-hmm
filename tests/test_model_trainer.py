@@ -215,11 +215,6 @@ def test_rolling_signal_rechecks_return_and_volatility_after_each_fit(market_dat
     assert results["Signal"].tolist() == [1, 0, 0]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="ModelTrainer recalculates features on the already-trimmed test frame for each candidate.",
-)
 def test_each_candidate_receives_identical_initial_test_observations(market_data, install_models):
     first, second = _ScriptedHMM(), _ScriptedHMM()
     install_models(first, second)
