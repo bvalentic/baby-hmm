@@ -12,11 +12,11 @@ from datetime import datetime
 import time
 
 # TODO list:
-# - Use highest-scoring model (win rate and Sharpe) as selected model
+# - Use highest-scoring models (win rate and Sharpe) and iterate
 #   - Run baseline strategies and trading algorithms to see how model performs
-#   - Iterate and use top N in another round of modeling
-# - Incorporate macroeconomic indicators (interest rate, unemployment, major events)?
-#   - hmm.py also has model changes in todo - make sure this stays in sync with that
+#   - Iterate and use top N in another round of modeling until target is achieved
+#       - Target a higher Sharpe with model than buy-and-hold for provided dataset
+#       - Return best model if X number of iterations have not produced a winner
 # - Add ability to save or recall model for later use
 
 

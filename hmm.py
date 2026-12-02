@@ -12,7 +12,7 @@ from datetime import datetime
 
 
 # TODO list:
-# - Attempt adding a third parameter, or substituting one; candidates include:
+# - Attempt adding parameters, or substituting one; candidates include:
 #   - Difference between last day's close and next day's open
 #   - Macroeconomic indicators (interest rate, unemployment, major events)?
 #   - Replace Range with better volatility estimators
