@@ -19,6 +19,24 @@ python3 -m pip install -r requirements.txt
 python hmm.py # or whichever py file you want to run
 ```
 
+### Search for a model and recall its forecast
+
+```bash
+python hmm_fit.py --save models/spy.joblib
+python hmm_fit.py --load models/spy.joblib
+```
+
+The search defaults to SPY with a historical start of `2019-01-01` and an
+exclusive historical end of `2025-01-01`. It uses 16 candidates per round, four
+leaders, at most three rounds, and seed 42. Run `python hmm_fit.py --help` for
+options. The first 80% of the rolling dates are used for selection. The final
+20% are reported as a holdout for the selected candidate. The search returns
+its best candidate even if it does not beat buy-and-hold.
+
+`--save` writes the selected fitted model, its metrics, and its dated forecast.
+`--load` displays those saved results offline. Load only bundles from a trusted
+source.
+
 ## Concepts
 
 ### Summary of Key Concepts

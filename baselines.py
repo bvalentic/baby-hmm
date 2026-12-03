@@ -35,7 +35,7 @@ def persistence_signal(reference_series: pd.Series) -> pd.Series:
 
 
 def random_walk_baseline_sharpe(returns_series: pd.Series, n_sims: int = 500,
-                                 p_long: float = 0.5, percentile: float = 95):
+                                 p_long: float = 0.5, percentile: float = 95, *, rng=None):
     """
     Score `n_sims` random long/flat strategies on the same Returns series to
     build a null-hypothesis Sharpe distribution, rather than comparing
@@ -45,10 +45,11 @@ def random_walk_baseline_sharpe(returns_series: pd.Series, n_sims: int = 500,
     against percentile_sharpe (default: 95th) -- beating the mean isn't a
     meaningful bar, since roughly half of random draws clear it by chance.
     """
+    draw = np.random.binomial if rng is None else rng.binomial
     sharpes = []
     for _ in range(n_sims):
         signal = pd.Series(
-            np.random.binomial(1, p_long, len(returns_series)),
+            draw(1, p_long, len(returns_series)),
             index=returns_series.index,
         )
         strat_returns = signal.shift(1) * returns_series

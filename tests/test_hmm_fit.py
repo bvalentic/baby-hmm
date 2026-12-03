@@ -348,3 +348,215 @@ def test_late_forecast_failure_still_emits_one_output_per_window(feature_frame):
     assert results["exception_list"] == [2]
     assert len(results["signals"]) == results["run_count"] == 1
     assert len(results["states"]) == results["run_count"]
+
+
+def test_failed_final_refit_keeps_matching_model_and_forecast(feature_frame):
+    model = _ScriptedHMM(failures=(2,), failure_phase="forecast")
+    rolling = hmm_fit.evaluate_candidate(model, feature_frame, 2)
+
+    assert rolling["states"] == [0, 1, 1]
+    assert rolling["forecast"] == {
+        "as_of": "2024-01-08", "state": 1, "bull_regimes": [0],
+        "probabilities": [0.3, 0.7],
+    }
+    np.testing.assert_array_equal(rolling["model"].transmat_[1], [0.3, 0.7])
+    assert model.fit_inputs == []
+
+
+def test_historical_child_is_seeded_from_an_independent_copy():
+    class Trainable:
+        init_params = ""
+        means_ = np.array([[0.01, 0.02], [-0.01, 0.03]])
+
+        def fit(self, training):
+            self.input_means = self.means_.copy()
+            return self
+
+    parent = Trainable()
+    parent.means_ = parent.means_.copy()
+    original = parent.means_.copy()
+    training = np.array([[0.04, 0.01], [-0.02, 0.06], [-0.04, 0.07]])
+    rng = np.random.default_rng(42)
+    expected = original + rng.normal(size=(2, 2)) * 0.1 * training.std(axis=0)
+    child = hmm_fit.fit_historical(training, np.random.default_rng(42), parent)
+
+    np.testing.assert_allclose(child.input_means, expected)
+    np.testing.assert_array_equal(parent.means_, original)
+    assert child.init_params == ""
+
+
+def test_rounds_reuse_ranked_leaders_and_finish_the_winning_round(monkeypatch, feature_frame):
+    settings = hmm_fit.SearchSettings(candidates_per_round=3, top_n=2, max_rounds=3)
+    scores = iter([0.5, 0.4, 0.4, np.nan, 0.45, 0.6, 0.6])
+    win_rates = iter([0.6, 0.8, 1.0, 0.9, 0.7, 0.7])
+    parents = []
+
+    def fit(training, rng, parent):
+        parents.append(parent)
+        return len(parents)
+
+    monkeypatch.setattr(hmm_fit, "fit_historical", fit)
+    monkeypatch.setattr(hmm_fit, "evaluate_candidate",
+                        lambda *args: {"signals": [1, 0, 1], "win_rate": next(win_rates)})
+    monkeypatch.setattr(hmm_fit.functions, "sharpe_ratio", lambda _: next(scores))
+
+    winner, target_met = hmm_fit.search_models(None, feature_frame, 2, settings)
+
+    assert target_met
+    assert winner.number == 5
+    assert parents == [None, None, None, 2, 1, 2]
+
+
+@pytest.mark.parametrize("sharpe", [0.5, np.nan])
+def test_exhaustion_returns_best_usable_candidate(monkeypatch, feature_frame, sharpe):
+    settings = hmm_fit.SearchSettings(candidates_per_round=2, top_n=1, max_rounds=2)
+    scores = iter([0.5, sharpe, sharpe, sharpe])
+    candidates = iter([1, 2, 3, 4])
+
+    def fit(training, rng, parent):
+        number = next(candidates)
+        if number == 2:
+            raise ValueError("failed historical fit")
+        return number
+
+    monkeypatch.setattr(hmm_fit, "fit_historical", fit)
+    monkeypatch.setattr(hmm_fit, "evaluate_candidate",
+                        lambda model, *_: {"signals": [1, 0, 1], "win_rate": 1 / model})
+    monkeypatch.setattr(hmm_fit.functions, "sharpe_ratio", lambda _: next(scores))
+
+    winner, target_met = hmm_fit.search_models(None, feature_frame, 2, settings)
+
+    assert not target_met
+    assert winner.number == 1
+
+
+def test_search_fails_clearly_when_all_candidates_fail(monkeypatch, feature_frame):
+    settings = hmm_fit.SearchSettings(candidates_per_round=1, top_n=1, max_rounds=2)
+
+    def fail(*args):
+        raise RuntimeError("Failed fit")
+
+    monkeypatch.setattr(hmm_fit, "fit_historical", fail)
+    with pytest.raises(RuntimeError, match="No usable candidate"):
+        hmm_fit.search_models(None, feature_frame, 2, settings)
+
+
+def test_period_aligns_sharpe_returns_and_lags_trading_signals(monkeypatch):
+    dates = pd.bdate_range("2024-01-02", periods=56)
+    closes = pd.Series(np.arange(100.0, 156.0), index=dates)
+    results = pd.DataFrame({
+        "Open": closes.iloc[-4:] - 0.5,
+        "Close": closes.iloc[-4:],
+        "Signal": [1, 0, 1, 0],
+        "Returns": [0.01, 0.02, -0.03, 0.04],
+    }, index=dates[-4:])
+    scored = []
+    random_input = []
+
+    def random_baseline(returns, *, rng):
+        random_input.append(returns.copy())
+        assert rng.integers(1000) == np.random.default_rng(42).integers(1000)
+        return 0.0, 1.0
+
+    monkeypatch.setattr(hmm_fit.baselines, "random_walk_baseline_sharpe", random_baseline)
+    monkeypatch.setattr(hmm_fit.functions, "sharpe_ratio", lambda values: scored.append(values) or 0.0)
+    metrics = hmm_fit.period_metrics(results, closes, [True, None, False, True], 42)
+
+    assert len(scored) == 3
+    for values in scored:
+        pd.testing.assert_index_equal(values.index, dates[-3:])
+    np.testing.assert_allclose(scored[0], [0.02, 0.0, 0.04])
+    np.testing.assert_allclose(scored[1], [0.02, -0.03, 0.04])
+    np.testing.assert_allclose(scored[2], scored[1])
+    pd.testing.assert_series_equal(random_input[0], results["Returns"])
+    assert metrics["scored_count"] == 3
+    assert metrics["correct_predictions"] == 2
+    assert metrics["full_allocation_value"] != metrics["moderate_value"]
+
+
+def test_holdout_returns_cannot_affect_winner(monkeypatch):
+    dates = pd.bdate_range("2024-01-02", periods=12)
+    close = np.linspace(100.0, 102.0, len(dates))
+    prices = pd.DataFrame({
+        "Close": close, "Open": close - 0.5, "Range": 0.03,
+        "Returns": [0.01, 0.01, 0.02, -0.01, 0.04, 0.01, -0.02, 0.03,
+                    0.04, 0.01, -0.03, 0.01],
+    }, index=dates)
+    settings = hmm_fit.SearchSettings(candidates_per_round=2, top_n=1, max_rounds=2)
+    seed_draws = []
+
+    def fit(training, rng, parent):
+        draw = int(rng.integers(100))
+        seed_draws.append(draw)
+        return _ScriptedHMM(states=(draw % 2, (draw + 1) % 2) * 5)
+
+    monkeypatch.setattr(hmm_fit, "prepare_data", lambda *args: (None, prices, 6))
+    monkeypatch.setattr(hmm_fit, "fit_historical", fit)
+    monkeypatch.setattr(hmm_fit.baselines, "random_walk_baseline_sharpe",
+                        lambda returns, *, rng: (0.0, 1.0))
+    original = hmm_fit.run_search(settings, 2)
+    original_draws = seed_draws[:]
+    seed_draws.clear()
+
+    prices.loc[dates[8:], "Returns"] *= -1
+    changed = hmm_fit.run_search(settings, 2)
+
+    assert changed["candidate"] == original["candidate"]
+    assert changed["target_met"] == original["target_met"]
+    assert changed["search"] == original["search"]
+    assert changed["holdout"]["buy_and_hold_sharpe"] != original["holdout"]["buy_and_hold_sharpe"]
+    assert seed_draws == original_draws
+
+
+@pytest.mark.parametrize("target_met", [True, False])
+def test_bundle_round_trips_and_main_recalls_offline(monkeypatch, tmp_path, capsys, target_met):
+    model = hmm_fit.hmm.GaussianHMM(n_components=2, covariance_type="full")
+    model.n_features = 2
+    model.startprob_ = np.array([0.5, 0.5])
+    model.transmat_ = np.array([[0.8, 0.2], [0.3, 0.7]])
+    model.means_ = np.array([[0.01, 0.02], [-0.01, 0.03]])
+    model.covars_ = np.tile(np.eye(2), (2, 1, 1))
+    metrics = dict.fromkeys(hmm_fit._METRIC_FIELDS, 0)
+    metrics.update(start="2024-01-02", end="2024-01-08")
+    holdout = {**metrics, "hmm_sharpe": np.nan}
+    bundle = {
+        "version": hmm_fit.BUNDLE_VERSION, "model": model, "ticker": "SPY",
+        "candidate": 4, "target_met": target_met, "settings": {},
+        "search": metrics, "holdout": holdout, "latest_date": "2024-01-10",
+        "forecast": {"as_of": "2024-01-08", "state": 1, "bull_regimes": [0],
+                     "probabilities": [0.3, 0.7]},
+    }
+    path = tmp_path / "models" / "spy.joblib"
+    monkeypatch.setattr(hmm_fit, "run_search", lambda *args: bundle)
+    hmm_fit.main(["--save", str(path)])
+    capsys.readouterr()
+
+    def unexpected(*args):
+        pytest.fail("Offline recall tried to fetch market data or run the search")
+
+    monkeypatch.setattr(hmm_fit, "run_search", unexpected)
+    monkeypatch.setattr(hmm_fit.yf, "download", unexpected)
+    loaded = hmm_fit.main(["--load", str(path)])
+    output = capsys.readouterr().out
+
+    assert loaded["forecast"] == bundle["forecast"]
+    assert loaded["search"] == metrics
+    pd.testing.assert_series_equal(pd.Series(loaded["holdout"]), pd.Series(holdout))
+    assert loaded["target_met"] is target_met
+    np.testing.assert_array_equal(loaded["model"].covars_, model.covars_)
+    assert "2024-01-08 (stale, last observation 2024-01-10)" in output
+    assert "70.00%" in output
+    assert "HMM Sharpe n/a" in output
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_recall_explains_missing_corrupt_and_unsupported_files(tmp_path):
+    path = tmp_path / "spy.joblib"
+    with pytest.raises(RuntimeError, match="Could not read model bundle"):
+        hmm_fit.load_bundle(path)
+    path.write_text("invalid bundle")
+    with pytest.raises(RuntimeError, match="Could not read model bundle"):
+        hmm_fit.load_bundle(path)
+    hmm_fit.joblib.dump({"version": -1}, path)
+    with pytest.raises(ValueError, match="Unsupported model bundle"):
+        hmm_fit.load_bundle(path)
